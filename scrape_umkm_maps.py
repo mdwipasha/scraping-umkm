@@ -54,6 +54,10 @@ class AccessBlocked(RuntimeError):
     """Raised when a CAPTCHA or Google access block is visible."""
 
 
+class PlaceDetailsUnavailable(RuntimeError):
+    """Raised when a clicked Maps result has not rendered its detail panel."""
+
+
 def read_json(path: Path, default: Any) -> Any:
     if not path.exists():
         return default
@@ -173,6 +177,49 @@ def append_row(csv_path: Path, row: dict[str, str]) -> None:
         file.flush()
 
 
+def upsert_row(csv_path: Path, new_row: dict[str, str]) -> str:
+    """Persist one place, enriching an existing matching row when available.
+
+    Only non-empty values just extracted from Maps replace old values.  This
+    lets a resumed run repair previously blank fields without inventing data.
+    """
+    with csv_path.open("r", newline="", encoding="utf-8-sig") as file:
+        rows = list(csv.DictReader(file))
+
+    new_url = normalized_url(new_row["URL Google Maps"])
+    new_key = listing_key(new_row)
+    match_index = next((
+        index for index, existing in enumerate(rows)
+        if (
+            existing.get("URL Google Maps")
+            and normalized_url(existing["URL Google Maps"]) == new_url
+        ) or (all(new_key) and listing_key(existing) == new_key)
+    ), None)
+    if match_index is None:
+        append_row(csv_path, new_row)
+        return "ditambahkan"
+
+    merged = rows[match_index].copy()
+    changed = False
+    for column in CSV_COLUMNS:
+        value = new_row.get(column, "")
+        if value and merged.get(column, "") != value:
+            merged[column] = value
+            changed = True
+    if not changed:
+        return "sudah ada"
+
+    rows[match_index] = merged
+    temporary = csv_path.with_suffix(csv_path.suffix + ".tmp")
+    with temporary.open("w", newline="", encoding="utf-8-sig") as file:
+        writer = csv.DictWriter(file, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+        file.flush()
+    temporary.replace(csv_path)
+    return "diperbarui"
+
+
 def format_phone(raw: str) -> str:
     """Normalize confidently Indonesian numbers; leave ambiguous values untouched."""
     raw = raw.strip()
@@ -188,9 +235,13 @@ def format_phone(raw: str) -> str:
 
 def parse_rating(label: str) -> tuple[str, str]:
     # Read only the rating element; never scan the whole page for a number.
-    rating_match = re.search(r"^\s*([0-5](?:[,.]\d+)?)\b|([0-5](?:[,.]\d+)?)\s*(?:bintang|star)", label, re.IGNORECASE)
-    count_match = re.search(r"([\d.,]+)\s*(?:ulasan|reviews?)\b", label, re.IGNORECASE)
-    rating = (rating_match.group(1) or rating_match.group(2)).replace(",", ".") if rating_match else ""
+    rating_match = re.search(r"(?m)^\s*([0-5](?:[,.]\d+)?)\s*$", label)
+    if not rating_match:
+        rating_match = re.search(r"([0-5](?:[,.]\d+)?)\s*(?:bintang|star)", label, re.IGNORECASE)
+    count_match = re.search(r"(?m)^\s*\(([\d.,]+)\)\s*$", label)
+    if not count_match:
+        count_match = re.search(r"([\d.,]+)\s*(?:ulasan|reviews?)\b", label, re.IGNORECASE)
+    rating = rating_match.group(1).replace(",", ".") if rating_match else ""
     rating_count = re.sub(r"\D", "", count_match.group(1)) if count_match else ""
     return rating, rating_count
 
@@ -206,10 +257,10 @@ async def assert_not_blocked(page: Page) -> None:
         raise AccessBlocked("CAPTCHA, halaman unusual traffic, atau blokir Google terdeteksi")
 
 
-async def first_text(page: Page, selectors: list[str]) -> str:
+async def first_text(scope: Any, selectors: list[str]) -> str:
     for selector in selectors:
         try:
-            locator = page.locator(selector).first
+            locator = scope.locator(selector).first
             if await locator.count() and await locator.is_visible(timeout=1_000):
                 value = (await locator.inner_text(timeout=1_000)).strip()
                 if value:
@@ -219,10 +270,10 @@ async def first_text(page: Page, selectors: list[str]) -> str:
     return ""
 
 
-async def first_attribute(page: Page, selectors: list[str], attribute: str) -> str:
+async def first_attribute(scope: Any, selectors: list[str], attribute: str) -> str:
     for selector in selectors:
         try:
-            locator = page.locator(selector).first
+            locator = scope.locator(selector).first
             if await locator.count():
                 value = await locator.get_attribute(attribute, timeout=1_000)
                 if value:
@@ -338,52 +389,71 @@ async def extract_place(
     await assert_not_blocked(page)
     try:
         await page.locator("h1.DUwDvf").first.wait_for(state="visible", timeout=12_000)
-    except PlaywrightTimeout:
-        logger.warning("Judul detail tempat (h1.DUwDvf) tidak ditemukan untuk URL %s.", source_url)
+        place_panel = page.locator("h1.DUwDvf").locator("xpath=ancestor::*[@role='main']").first
+        body = await place_panel.inner_text(timeout=10_000)
+    except (PlaywrightTimeout, PlaywrightError) as exc:
+        logger.warning("Panel detail tempat belum tersedia untuk URL %s: %s", source_url, exc)
+        raise PlaceDetailsUnavailable(source_url) from exc
     await assert_not_blocked(page)
 
-    body = await page.locator("body").inner_text(timeout=5_000)
     if re.search(r"tutup\s+permanen", body, re.IGNORECASE):
         logger.info("Dilewati karena tutup permanen: %s", source_url)
         return None
 
     # Generic h1 is the Maps panel heading "Hasil". Never use it as a name.
-    name = await first_text(page, ["h1.DUwDvf", "h1[class*='DUwDvf']"])
+    name = await first_text(place_panel, ["h1.DUwDvf", "h1[class*='DUwDvf']"])
     if not name:
-        logger.warning("Tempat dilewati karena nama detail tidak ditemukan; URL: %s", source_url)
-        return None
+        logger.warning("Nama detail tempat belum tersedia untuk URL %s.", source_url)
+        raise PlaceDetailsUnavailable(source_url)
     category_selectors = [
         'button[jsaction*="pane.rating.category"]',
         'button[aria-label][jsaction*="category"]',
+        'button[jsaction*="category"]',
     ]
-    maps_category = await first_attribute(page, category_selectors, "aria-label")
+    header_panel = place_panel.locator("h1.DUwDvf").locator("xpath=../..").first
+    maps_category = await first_attribute(header_panel, category_selectors, "aria-label")
     # Some Maps layouts render the category as visible button text without an aria-label.
     if not maps_category:
-        maps_category = await first_text(page, category_selectors)
-    address = await first_attribute(page, [
+        maps_category = await first_text(header_panel, category_selectors)
+    address = await first_attribute(place_panel, [
         'button[data-item-id^="address"]', 'button[aria-label^="Alamat:"]', 'button[aria-label^="Address:"]',
     ], "aria-label")
     address = re.sub(r"^(Alamat|Address):\s*", "", address, flags=re.IGNORECASE)
-    phone = await first_attribute(page, [
+    phone = await first_attribute(place_panel, [
         'button[data-item-id^="phone:tel:"]', 'button[aria-label^="Telepon:"]', 'button[aria-label^="Phone:"]',
     ], "aria-label")
     phone = re.sub(r"^(Telepon|Phone):\s*", "", phone, flags=re.IGNORECASE)
-    website = await first_attribute(page, [
+    website = await first_attribute(place_panel, [
         'a[data-item-id="authority"]', 'a[aria-label^="Situs web:"]', 'a[aria-label^="Website:"]',
     ], "href")
-    rating_label = await first_attribute(page, [
+    rating_label = await first_text(header_panel, [".F7nice", ".LBgpqf"])
+    if not rating_label:
+        rating_label = await first_attribute(place_panel, [
         'button[jsaction*="pane.rating.moreReviews"]',
         'button[aria-label*="ulasan"]', 'button[aria-label*="review"]',
-        'div[role="img"][aria-label*="bintang"]', 'div[role="img"][aria-label*="star"]',
+        'span[aria-label*="bintang"]', 'span[aria-label*="star"]',
     ], "aria-label")
     rating, rating_count = parse_rating(rating_label)
-    hours_label = await first_attribute(page, [
-        'button[data-item-id="oh"]', 'button[aria-label^="Jam:"]', 'button[aria-label^="Hours:"]',
-    ], "aria-label")
+    hours_button = place_panel.locator('div[role="button"][jsaction*="openhours"]').first
+    hours_row = hours_button.locator("xpath=..")
+    # Google Maps already exposes today's complete time range in this table.
+    hours_label = await first_attribute(hours_row, ['td[role="text"]'], "aria-label")
     if not hours_label:
-        hours_label = await first_text(page, ['button[data-item-id="oh"]'])
+        hours_label = await first_attribute(place_panel, [
+            'button[data-item-id="oh"]', 'button[aria-label^="Jam:"]', 'button[aria-label^="Hours:"]',
+        ], "aria-label")
+    if not hours_label:
+        hours_label = await first_text(place_panel, ['button[data-item-id="oh"]'])
+    if not hours_label:
+        # The current Maps layout renders the active schedule as plain text in
+        # the place panel, e.g. "Buka · Tutup pukul 21.30".
+        hours_label = next((
+            line.strip() for line in body.splitlines()
+            if re.match(r"^(?:buka|tutup|open|closed)\b", line.strip(), re.IGNORECASE)
+            and ("pukul" in line.lower() or "jam" in line.lower())
+        ), "")
     opening_hours = re.sub(r"^(Jam|Hours):\s*", "", hours_label, flags=re.IGNORECASE).strip()
-    time_range = re.search(r"(\d{1,2}(?:[.:]\d{2})?)\s*(?:–|—|-)\s*(\d{1,2}(?:[.:]\d{2})?)", opening_hours)
+    time_range = re.search(r"(\d{1,2}(?:[.:]\d{2})?)\s*(?:–|—|-|hingga|sampai|to)\s*(\d{1,2}(?:[.:]\d{2})?)", opening_hours, re.IGNORECASE)
     opens_at = time_range.group(1) if time_range else ""
     closes_at = time_range.group(2) if time_range else ""
     if not opens_at:
@@ -398,6 +468,10 @@ async def extract_place(
         status = "tutup"
     else:
         status = ""
+    if re.match(r"^(?:buka|open)\b", opening_hours, re.IGNORECASE):
+        status = "buka"
+    elif re.match(r"^(?:tutup|closed)\b", opening_hours, re.IGNORECASE):
+        status = "tutup"
     maps_url = page.url if "/maps/place/" in page.url else source_url
 
     fields = {
@@ -434,6 +508,44 @@ async def return_to_results(page: Page, search_url: str, config: dict[str, Any],
         await pause(config)
         await assert_not_blocked(page)
         return await page.locator('div[role="feed"]').first.is_visible(timeout=10_000)
+
+
+async def enrich_existing_csv(
+    page: Page, csv_path: Path, config: dict[str, Any], logger: logging.Logger
+) -> int:
+    """Fill blank detail fields in existing CSV rows using their saved Maps URLs."""
+    targets = (
+        "Kategori Google Maps", "Rating", "Jumlah ulasan", "Jam operasional", "Jam buka", "Jam tutup",
+    )
+    with csv_path.open("r", newline="", encoding="utf-8-sig") as file:
+        rows = list(csv.DictReader(file))
+    pending = [
+        row for row in rows
+        if row.get("URL Google Maps") and any(not row.get(column, "").strip() for column in targets)
+    ]
+    logger.info("Mode lengkapi CSV: %d dari %d baris perlu diperiksa.", len(pending), len(rows))
+    updated = 0
+    for index, existing in enumerate(pending, start=1):
+        url = existing["URL Google Maps"]
+        logger.info("Melengkapi %d/%d: %s", index, len(pending), existing.get("Nama") or url)
+        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        await pause(config)
+        await assert_not_blocked(page)
+        try:
+            extracted = await extract_place(
+                page, existing.get("Kategori pencarian", ""), existing.get("Kecamatan", ""), url, logger
+            )
+        except PlaceDetailsUnavailable:
+            logger.warning("Baris belum dapat dilengkapi dan akan dicoba pada menjalankan mode ini berikutnya: %s", url)
+            continue
+        if extracted is not None:
+            result = upsert_row(csv_path, extracted)
+            if result == "diperbarui":
+                updated += 1
+                logger.info("Diperbarui: %s", extracted["Nama"] or url)
+        await pause(config)
+    logger.info("Mode lengkapi CSV selesai: %d baris diperbarui.", updated)
+    return 0
 
 
 def validate_config(config: dict[str, Any]) -> None:
@@ -490,6 +602,8 @@ async def main() -> int:
         browser: Browser = await playwright.chromium.launch(headless=False, slow_mo=150)
         page = await browser.new_page(locale="id-ID", viewport={"width": 1440, "height": 1000})
         try:
+            if "--lengkapi-csv" in sys.argv:
+                return await enrich_existing_csv(page, csv_path, config, logger)
             for category in config["categories"]:
                 for kecamatan in config["kecamatan"]:
                     query_id = f"{category.strip()} | {kecamatan.strip()}"
@@ -503,25 +617,32 @@ async def main() -> int:
                     await assert_not_blocked(page)
                     urls, query_exhausted = await collect_result_urls(page, int(config["max_results_per_query"]), config, logger)
                     unopened_results = 0
+                    unavailable_details = 0
                     for result_index, source_url in enumerate(urls):
                         if not await click_result(page, source_url, config, logger, reset_to_top=(result_index == 0)):
                             unopened_results += 1
                             continue
                         await pause(config)
-                        row = await extract_place(page, category, kecamatan, source_url, logger)
+                        try:
+                            row = await extract_place(page, category, kecamatan, source_url, logger)
+                        except PlaceDetailsUnavailable:
+                            unavailable_details += 1
+                            logger.warning("Tempat akan dicoba lagi saat resume: %s", source_url)
+                            await return_to_results(page, search_url, config, logger)
+                            continue
                         if row is not None:
                             url_key = normalized_url(row["URL Google Maps"])
                             place_key = listing_key(row)
-                            if url_key in known_urls or (all(place_key) and place_key in known_names_addresses):
-                                logger.info("Duplikat dilewati: %s", row["Nama"] or row["URL Google Maps"])
-                            else:
-                                append_row(csv_path, row)
+                            save_status = upsert_row(csv_path, row)
+                            if save_status != "sudah ada":
                                 known_urls.add(url_key)
                                 if all(place_key):
                                     known_names_addresses.add(place_key)
-                                logger.info("Tersimpan: %s", row["Nama"] or row["URL Google Maps"])
+                                logger.info("%s: %s", save_status.capitalize(), row["Nama"] or row["URL Google Maps"])
+                            else:
+                                logger.info("Data sama, tidak berubah: %s", row["Nama"] or row["URL Google Maps"])
                         await return_to_results(page, search_url, config, logger)
-                    if query_exhausted and unopened_results == 0:
+                    if query_exhausted and unopened_results == 0 and unavailable_details == 0:
                         completed.add(query_id)
                         incomplete.discard(query_id)
                         progress["completed_queries"] = sorted(completed)
@@ -533,8 +654,8 @@ async def main() -> int:
                         progress["incomplete_queries"] = sorted(incomplete)
                         write_json_atomic(progress_path, progress)
                         logger.warning(
-                            "Query belum ditandai selesai (%d hasil tidak dapat dibuka atau daftar belum habis): %s",
-                            unopened_results, query_id,
+                            "Query belum ditandai selesai (%d hasil tidak dapat dibuka, %d panel detail belum siap, atau daftar belum habis): %s",
+                            unopened_results, unavailable_details, query_id,
                         )
                     await pause(config, "query")
         except AccessBlocked as exc:

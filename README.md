@@ -1,4 +1,4 @@
-# Pengumpul UMKM Jakarta dari Google Maps
+# Pengumpul UMKM dari Google Maps
 
 Skrip ini membuka satu jendela Chromium yang terlihat (headed), memakai satu tab, dan memproses hasil secara berurutan. Hasil disimpan segera setelah satu tempat selesai agar data yang sudah terkumpul tetap ada bila proses berhenti. Skrip tidak memakai login Google dan tidak membuat nilai pengganti untuk data yang gagal dibaca.
 
@@ -34,8 +34,8 @@ Sebelum menggunakan pengumpulan otomatis, pastikan penggunaan Anda sesuai dengan
 5. Instal paket Python dan browser Chromium yang dipakai Playwright:
 
    ```powershell
-   py -m pip install -r requirements.txt
-   py -m playwright install chromium
+   python -m pip install -r requirements.txt
+   python -m playwright install chromium
    ```
 
 ## Mengisi konfigurasi
@@ -55,7 +55,7 @@ Jangan menambahkan nilai selain teks ke `categories` atau `kecamatan`. Simpan be
 Dengan lingkungan Python masih aktif, jalankan:
 
 ```powershell
-py .\scrape_umkm_maps.py
+python .\scrape_umkm_maps.py
 ```
 
 Jendela browser akan tampil. Jangan gunakan jendela atau tab itu selama skrip bekerja. Untuk menghentikan secara manual, tekan `Ctrl+C` di PowerShell; data yang sudah ditulis dan daftar query selesai tetap tersimpan.
@@ -71,3 +71,19 @@ Tempat bertanda **tutup permanen** tidak dimasukkan ke CSV. Duplikat dicek memak
 Jika ada CAPTCHA atau blokir, tutup browser bila masih terbuka dan periksa `scraper.log`. Setelah Anda memutuskan bahwa akses dapat dilanjutkan secara sah, jalankan perintah yang sama lagi; CSV dan query yang sudah selesai tetap dipertahankan.
 
 Catatan untuk Windows: skrip menulis waktu pengambilan dengan offset WIB `+07:00` dan tidak memerlukan paket zona-waktu tambahan.
+
+Jika log menyatakan panel detail tempat belum tersedia, itu berarti Google Maps belum selesai menampilkan detail satu hasil. Skrip versi ini tidak berhenti: hasil tersebut dicatat, query tidak ditandai selesai, lalu dapat dicoba lagi saat skrip dijalankan ulang.
+
+## Melengkapi kolom detail yang sudah telanjur kosong
+
+Jika CSV sudah dibuat dengan versi skrip sebelumnya, gunakan perintah berikut. Skrip membuka satu browser headed dan hanya mengunjungi ulang URL Google Maps yang sudah tersimpan untuk melengkapi `Kategori Google Maps`, `Rating`, `Jumlah ulasan`, `Jam operasional`, `Jam buka`, dan `Jam tutup`. Baris tidak diduplikasi.
+
+```powershell
+python .\scrape_umkm_maps.py --lengkapi-csv
+```
+
+Jika perintah `python` tidak menunjuk ke lingkungan `.venv`, gunakan bentuk yang pasti ini:
+
+```powershell
+.\.venv\Scripts\python.exe .\scrape_umkm_maps.py --lengkapi-csv
+```
