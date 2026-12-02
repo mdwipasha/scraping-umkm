@@ -1,0 +1,23 @@
+# Python virtual environments and bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local scraper output, checkpoints, and logs
+umkm_jakarta.csv
+umkm_jakarta.pre_schema_change*.bak.csv
+progress.json
+scraper.log
+
+# Playwright test/debug artifacts
+playwright-report/
+test-results/
+blob-report/
+trace.zip
+
+# Local editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

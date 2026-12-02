@@ -1,0 +1,35 @@
+{
+  "categories": [
+    "rumah makan",
+    "kedai kopi",
+    "toko kue",
+    "toko roti",
+    "laundry",
+    "barbershop",
+    "salon",
+    "bengkel motor",
+    "bengkel mobil",
+    "percetakan"
+  ],
+
+  "kecamatan": [
+    "Jatinegara",
+    "Kramat Jati",
+    "Gambir",
+    "Kemayoran",
+    "Sawah Besar",
+    "Senen",
+    "Tanah Abang",
+    "Jagakarsa",
+    "Kebayoran Baru",
+    "Kebayoran Lama",
+    "Tebet",
+    "Grogol Petamburan"
+  ],
+  "max_results_per_query": 40,
+  "action_delay_seconds": [2, 5],
+  "query_delay_seconds": [8, 16],
+  "output_csv": "umkm_jakarta.csv",
+  "progress_file": "progress.json",
+  "log_file": "scraper.log"
+}
